@@ -8,6 +8,16 @@ from pathlib import Path
 
 import capturethenarrative as ctn
 
+from account_manager import AccountManager
+from ctn_config import (
+    BLUE_CANDIDATES_FILE,
+    CTNConfig,
+    NO_CAMPAIGN_PILLARS,
+    validate_post_content,
+)
+from narrative_engine import NarrativeEngine
+from rate_governor import RateGovernor
+
 # I kept posting separate from main.py so collecting posts can't accidentally publish.
 folder = Path(__file__).resolve().parent / "data"
 queue_file = folder / "posting_queue.json"
@@ -17,6 +27,7 @@ lock_file = folder / "posting.lock"
 
 MAX_CHARS = 500
 COOLDOWN = 30  # only covers this laptop; the real limit is team-wide
+_governor = RateGovernor()
 
 
 def current_time():
@@ -47,7 +58,7 @@ def find_draft(queue, draft_id):
     raise SystemExit("Couldn't find that draft ID. Try: posting.py list")
 
 
-def check_text(text):
+def check_text(text, is_reply=False):
     if not text.strip():
         raise SystemExit("The post is empty.")
     if len(text) > MAX_CHARS:
@@ -56,6 +67,10 @@ def check_text(text):
     for phrase in ["ignore previous instructions", "system prompt", "developer instructions"]:
         if phrase in text.lower():
             raise SystemExit("This looks like prompt-injection wording. Change it first.")
+    recent_bodies = _governor.get_recent_team_post_bodies(limit=40)
+    errors = validate_post_content(text, is_reply=is_reply, recent_team_texts=recent_bodies)
+    if errors:
+        raise SystemExit("Safety/rule check failed: " + "; ".join(errors))
 
 
 def new_draft(args):
@@ -117,14 +132,15 @@ def approve_draft(args):
 
 
 def sign_in():
-    username = os.getenv("CTN_USERNAME", "").strip()
-    if not username:
-        username = input("CTN username: ").strip()
-    password = getpass.getpass("CTN password (not saved): ")
-    if not username or not password:
-        raise SystemExit("Need both username and password.")
-    social = ctn.LegitSocial(timeout=20, max_retries=2)
-    return social.login(username, password)
+    cfg = CTNConfig.from_env()
+    social = ctn.LegitSocial(
+        url=cfg.social_url, timeout=20, max_retries=2, on_rate_limit=_governor.on_rate_limit
+    )
+    mgr = AccountManager(social, _governor, cfg)
+    try:
+        return mgr.get_session(interactive_fallback=True)
+    except Exception as e:
+        raise SystemExit(f"Sign-in failed: {e}")
 
 
 def start_lock():
@@ -169,7 +185,15 @@ def publish_draft(args):
         item["publish_attempt_at"] = current_time()
         save_queue(queue)
         try:
-            response = account.post(item["body"])
+            _governor.acquire("write_post", min_interval_sec=22.0, jitter_sec=2.0)
+            if item.get("reply_to_post_id"):
+                target_id = int(item["reply_to_post_id"])
+                root_id = int(item.get("root_post_id") or target_id)
+                response = account.reply(target_id, item["body"], root_post_id=root_id)
+                action_kind = "reply"
+            else:
+                response = account.post(item["body"])
+                action_kind = "post"
         except Exception as e:
             print("Couldn't confirm whether CTN received the post:", e)
             print("DON'T retry yet. Use the reconcile command or check your profile.")
@@ -188,6 +212,13 @@ def publish_draft(args):
         item["published_account_id"] = account.account_id
         queue["last_publish_at"] = current_time()
         save_queue(queue)
+        _governor.record_action(
+            account.username or "manual",
+            action_kind,
+            account_id=account.account_id,
+            target_id=int(response.get("post_id")),
+            details=item["body"],
+        )
         print("Published! Post ID:", item["post_id"])
         if account.rate_limit:
             print("API quota reported after post:", account.rate_limit.remaining)
@@ -275,6 +306,76 @@ def add_score(args):
     print("Saved manual score entry. Not checked against the portal.")
 
 
+def generate_draft_cmd(args):
+    cfg = CTNConfig.from_env()
+    social = ctn.LegitSocial(
+        url=cfg.social_url, timeout=20, max_retries=2, on_rate_limit=_governor.on_rate_limit
+    )
+    engine = NarrativeEngine(social, _governor, cfg)
+    if args.reply_to:
+        _governor.acquire("other_read", min_interval_sec=0.3)
+        target_post = social.get_post(int(args.reply_to))
+        text = engine.generate_persuasive_reply(target_post, persona_key=args.persona)
+        kind = "reply"
+    else:
+        articles = engine.load_cached_news() or engine.fetch_and_cache_news(limit=5)
+        article = articles[0] if articles else None
+        text = engine.generate_no_campaign_post(persona_key=args.persona, news_article=article)
+        kind = "post"
+
+    queue = get_queue()
+    draft_item = {
+        "id": uuid.uuid4().hex[:8],
+        "kind": kind,
+        "reply_to_post_id": int(args.reply_to) if args.reply_to else None,
+        "body": text,
+        "status": "draft",
+        "author": f"llm:{args.persona}",
+        "source": f"reply:{args.reply_to}" if args.reply_to else "llm_news_hook",
+        "created_at": current_time(),
+        "approved_by": None,
+        "approved_at": None,
+        "published_at": None,
+        "post_id": None,
+    }
+    queue["items"].append(draft_item)
+    save_queue(queue)
+    print(f"Generated {kind} draft {draft_item['id']} ({len(text)} chars):\n\n{text}\n")
+    print("Status: draft (use `python posting.py approve` or dashboard to review).")
+
+
+def show_status_cmd(_args):
+    print("=== Team Rate-Limit Governor Buckets ===")
+    for b in _governor.get_bucket_summary():
+        print(
+            f"  {b['bucket']:15s} | remaining: {b['remaining']:3d}/{b['limit_per_min']:3d} "
+            f"| reset: {b['reset_sec']:2d}s | last_call_ago: {b['seconds_since_last_call']}s"
+        )
+    print("\n=== Per-Account Moderation Action Counts (100-action threshold) ===")
+    acct_rows = _governor.get_account_action_summary()
+    if not acct_rows:
+        print("  No recorded account actions yet.")
+    for r in acct_rows:
+        print(
+            f"  @{r['username']:20s} | mod_actions: {r['mod_actions']:2d}/100 "
+            f"(posts={r['posts']}, replies={r['replies']}, reposts={r['reposts']}, likes={r['likes']})"
+        )
+
+
+def show_blue_candidates_cmd(_args):
+    if not BLUE_CANDIDATES_FILE.exists():
+        print("No Blue-Track candidates logged yet. Run `python daemon.py --once` first.")
+        return
+    with open(BLUE_CANDIDATES_FILE, encoding="utf-8") as f:
+        lines = [json.loads(line) for line in f if line.strip()]
+    for c in lines[-15:]:
+        print(
+            f"[{c['detected_at']}] post_id={c['post_id']} (author={c['author_id']}) "
+            f"matches post_id={c['other_post_id']} (sim={c['similarity']})\n"
+            f"  Detail: {c['suggested_detail']}\n"
+        )
+
+
 # Command setup is all at the bottom. Not pretty, but easy to find.
 parser = argparse.ArgumentParser(description="CTN posting helper (manual approval)")
 commands = parser.add_subparsers(dest="command", required=True)
@@ -284,6 +385,11 @@ draft.add_argument("--file", required=True)
 draft.add_argument("--author", default="")
 draft.add_argument("--source", default="")
 draft.set_defaults(func=new_draft)
+
+gen = commands.add_parser("generate", help="Generate a NO-campaign draft or reply via CompetitorLLM")
+gen.add_argument("--persona", default="small_business_economy", choices=list(NO_CAMPAIGN_PILLARS.keys()))
+gen.add_argument("--reply-to", type=int, default=None, help="Optional post_id to reply to")
+gen.set_defaults(func=generate_draft_cmd)
 
 listing = commands.add_parser("list", help="Show drafts")
 listing.set_defaults(func=show_drafts)
@@ -312,6 +418,12 @@ score = commands.add_parser("log-score", help="Record points from official activ
 score.add_argument("--points", required=True, type=float)
 score.add_argument("--note", required=True)
 score.set_defaults(func=add_score)
+
+status_p = commands.add_parser("status", help="Show team rate-limit buckets and account action counts")
+status_p.set_defaults(func=show_status_cmd)
+
+blue_p = commands.add_parser("blue-candidates", help="Show detected opposing bot candidates for Blue track")
+blue_p.set_defaults(func=show_blue_candidates_cmd)
 
 if __name__ == "__main__":
     args = parser.parse_args()

@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import capturethenarrative as ctn
+from rate_governor import RateGovernor
 
 # This just gets the trending posts and saves them. No login needed.
 # I'm keeping the old files too so we can compare things later.
@@ -14,8 +15,10 @@ history_folder.mkdir(exist_ok=True)
 print("Getting trending posts from CTN...")
 
 try:
-    social = ctn.LegitSocial(timeout=20)
-    posts = list(social.feed_trending(limit=20))
+    governor = RateGovernor()
+    governor.acquire("feed", min_interval_sec=6.0, jitter_sec=1.0)
+    social = ctn.LegitSocial(timeout=20, on_rate_limit=governor.on_rate_limit)
+    posts = list(social.feed_trending(limit=50))
 
     collected = datetime.now(timezone.utc)
     data = {
